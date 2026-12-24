@@ -1,0 +1,16 @@
+[package]
+name = "tool-judge"
+version = "0.1.0"
+edition = "2021"
+description = "Deterministic command-permission rails for agents: patterns in, verdicts out, no model involved."
+license = "MIT"
+repository = "https://github.com/SuperInstance/tool-judge-rust"
+documentation = "https://docs.rs/tool-judge"
+keywords = ["security", "permissions", "agents", "sandbox", "cli"]
+categories = ["security", "command-line-interface"]
+
+[dependencies]
+
+[[example]]
+name = "validate"
+path = "examples/validate.rs"
