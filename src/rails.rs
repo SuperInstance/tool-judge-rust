@@ -117,7 +117,7 @@ impl fmt::Display for Decision {
 pub fn quote_arg(arg: &str) -> String {
     let safe = !arg.is_empty()
         && arg.chars().all(|c| {
-            c.is_alphanumeric()
+            c.is_ascii_alphanumeric()
                 || matches!(c, '_' | '@' | '%' | '+' | '=' | ':' | ',' | '.' | '/' | '-')
         });
     if safe {
@@ -246,17 +246,127 @@ impl Pattern {
         match &self.program {
             None => glob_match(&self.arg_glob, &joined(argv)),
             Some(program) => {
-                let words: Vec<&str> = program.split(' ').collect();
-                if argv.len() < words.len() {
-                    return false;
+                let mut words: Vec<&str> = program.split_whitespace().collect();
+                if words.is_empty() {
+                    words.push("");
                 }
-                if joined(&argv[..words.len()]) != *program {
+                if argv.len() < words.len() || words.iter().zip(argv).any(|(w, a)| *w != a.as_ref())
+                {
                     return false;
                 }
                 glob_match(&self.arg_glob, &joined(&argv[words.len()..]))
             }
         }
     }
+}
+
+/// Programs that run another command named later in their own arguments.
+const WRAPPERS: [&str; 22] = [
+    "sudo", "doas", "su", "runuser", "pkexec", "env", "nice", "ionice", "nohup", "setsid",
+    "timeout", "time", "stdbuf", "xargs", "command", "exec", "chroot", "flock", "strace",
+    "taskset", "chrt", "busybox",
+];
+
+/// The most words a wrapped command may have and still be read.
+const MAX_WRAPPED_WORDS: usize = 4096;
+
+/// The program name of a word that may be a full path.
+fn basename(word: &str) -> &str {
+    word.rsplit('/').next().unwrap_or(word)
+}
+
+fn is_wrapped<S: AsRef<str>>(argv: &[S]) -> bool {
+    argv.first()
+        .is_some_and(|a| WRAPPERS.contains(&basename(a.as_ref())))
+}
+
+/// `env -S` hides a whole command line inside one argument.
+fn splits_a_string<S: AsRef<str>>(argv: &[S]) -> bool {
+    for (i, word) in argv.iter().enumerate() {
+        if basename(word.as_ref()) != "env" {
+            continue;
+        }
+        let mut rest = argv[i + 1..].iter().map(AsRef::as_ref);
+        while let Some(w) = rest.next() {
+            if w.starts_with("--split-string") {
+                return true;
+            }
+            if matches!(w, "-u" | "-C" | "--unset" | "--chdir") {
+                rest.next();
+            } else if w.starts_with('-') && !w.starts_with("--") {
+                if w.contains('S') {
+                    return true;
+                }
+            } else if !w.starts_with("--") && !w.contains('=') {
+                break;
+            }
+        }
+    }
+    false
+}
+
+/// Why an argv cannot be read as a command, or `None` when it can. Such a
+/// command is denied: no deny rule can be checked against it.
+pub(crate) fn unreadable<S: AsRef<str>>(argv: &[S]) -> Option<&'static str> {
+    let first = match argv.first() {
+        None => return Some("empty command"),
+        Some(a) => a.as_ref(),
+    };
+    if first.is_empty() {
+        return Some("empty program name");
+    }
+    if argv.iter().any(|a| a.as_ref().contains('\0')) {
+        return Some("NUL byte in the command");
+    }
+    if first.contains(char::is_whitespace) && (argv.len() == 1 || !first.contains('/')) {
+        return Some("a command line in one string, not an argument vector");
+    }
+    if is_wrapped(argv) {
+        if argv.len() > MAX_WRAPPED_WORDS {
+            return Some("wrapped command too long to read");
+        }
+        if splits_a_string(argv) {
+            return Some("env -S hides a command line in one argument");
+        }
+    }
+    None
+}
+
+/// The wider match used by deny and ask rules. It also tries the program's
+/// name without its path, every later word of a wrapper such as `sudo` as the
+/// start of a command, and every `:` in the pattern as the separator.
+/// Matching too much only refuses more, so allow rules never use this.
+pub(crate) fn matches_widely<S: AsRef<str>>(pattern: &Pattern, argv: &[S]) -> bool {
+    let words: Vec<&str> = argv.iter().map(AsRef::as_ref).collect();
+    let starts = if is_wrapped(argv) {
+        words.len().min(MAX_WRAPPED_WORDS)
+    } else {
+        words.len().min(1)
+    };
+    (0..starts).any(|start| {
+        let mut command = words[start..].to_vec();
+        let as_given = matches_one(pattern, &command);
+        let name = basename(command[0]);
+        if as_given || name == command[0] {
+            return as_given;
+        }
+        command[0] = name;
+        matches_one(pattern, &command)
+    })
+}
+
+fn matches_one(pattern: &Pattern, words: &[&str]) -> bool {
+    if pattern.matches(words) || glob_match(&pattern.raw, &words.join(" ")) {
+        return true;
+    }
+    pattern.raw.match_indices(':').any(|(i, _)| {
+        let head: Vec<&str> = pattern.raw[..i].split_whitespace().collect();
+        let n = head.len();
+        n > 0
+            && words.len() >= n
+            && glob_match(&head.join(" "), &words[..n].join(" "))
+            && glob_match(&pattern.raw[i + 1..], &words[n..].join(" "))
+    })
 }
 
 /// One named constraint: a verdict plus the patterns that trigger it.
@@ -312,9 +422,15 @@ impl Rail {
     }
 
     /// True when any of the rail's patterns matches argv.
+    ///
+    /// Allow rails match exactly as [`Pattern::matches`] does. Deny and ask
+    /// rails match more widely: see [the limits](crate#what-deny-rules-catch).
     #[must_use]
     pub fn hit<S: AsRef<str>>(&self, argv: &[S]) -> bool {
-        self.patterns.iter().any(|p| p.matches(argv))
+        self.patterns.iter().any(|p| match self.kind {
+            Verdict::Allow => p.matches(argv),
+            _ => matches_widely(p, argv),
+        })
     }
 }
 
@@ -382,10 +498,10 @@ impl Checker {
     /// the checker fails closed.
     #[must_use]
     pub fn check<S: AsRef<str>>(&self, argv: &[S]) -> Decision {
-        if argv.is_empty() {
+        if let Some(reason) = unreadable(argv) {
             return Decision {
                 verdict: Verdict::Deny,
-                reason: "empty command".to_string(),
+                reason: reason.to_string(),
                 rail: Some("malformed".to_string()),
                 annotated: None,
             };
@@ -530,44 +646,31 @@ fn match_token(p: &[char], pi: usize, c: char) -> Option<usize> {
 /// character. Returns the index just past the closing `]` on success.
 fn match_class(p: &[char], pi: usize, c: char) -> Option<usize> {
     let n = p.len();
-    let mut j = pi + 1;
-    let mut negate = false;
-    if j < n && p[j] == '!' {
-        negate = true;
-        j += 1;
+    let mut start = pi + 1;
+    let negate = start < n && p[start] == '!';
+    start += usize::from(negate);
+    // A ']' as the first member is a member, not the closer.
+    let mut end = start + 1;
+    while end < n && p[end] != ']' {
+        end += 1;
     }
-    // A ']' as the first member is a literal, not the closer.
-    let mut matched = false;
-    if j < n && p[j] == ']' {
-        if c == ']' {
-            matched = true;
-        }
-        j += 1;
-    }
-    let mut prev: Option<char> = None;
-    while j < n && p[j] != ']' {
-        // Range: `lo-hi`, but not when '-' is the final member.
-        if p[j] == '-' && prev.is_some() && j + 1 < n && p[j + 1] != ']' {
-            let lo = prev.unwrap();
-            let hi = p[j + 1];
-            if lo <= c && c <= hi {
-                matched = true;
-            }
-            prev = None;
-            j += 2;
-            continue;
-        }
-        if p[j] == c {
-            matched = true;
-        }
-        prev = Some(p[j]);
-        j += 1;
-    }
-    if j >= n {
+    if end >= n {
         // Unterminated '[' is a literal '['.
         return (c == '[').then_some(pi + 1);
     }
-    (matched != negate).then_some(j + 1)
+    let mut matched = false;
+    let mut j = start;
+    while j < end {
+        // `lo-hi` is a range; an inverted one has no members.
+        if j + 2 < end && p[j + 1] == '-' {
+            matched |= p[j] <= c && c <= p[j + 2];
+            j += 3;
+        } else {
+            matched |= p[j] == c;
+            j += 1;
+        }
+    }
+    (matched != negate).then_some(end + 1)
 }
 
 #[cfg(test)]

@@ -4,6 +4,19 @@ All notable changes to `tool-judge` are documented here. The format is based
 on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0]
+
+### Changed
+
+- Deny and ask rules also match a program given by full path, commands run
+  through wrappers such as `sudo` and `env`, and patterns with several colons.
+- A deny grant applies when the context leaves its scope unnamed.
+- An argv that cannot be read is denied.
+- Extra spaces in a program pattern no longer stop it matching.
+- `quote_arg` quotes non-ASCII text, as its documentation says.
+- Bracket expressions agree with `fnmatch` on inverted and `]` ranges.
+- The README says what text patterns cannot stop.
+
 ## [0.1.0] - 2026-12-24
 
 ### Added
