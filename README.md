@@ -73,6 +73,34 @@ character), `[abc]`, `[a-z]`, `[!abc]` (bracket expressions). Matching is
 case-sensitive. The glob engine is hand-rolled: this crate takes **zero
 external dependencies** on principle.
 
+## What deny rules catch, and what they cannot
+
+Deny and ask rules match more widely than allow rules:
+
+* a program called by its full path: `rm:*` catches `/bin/rm`;
+* a command run through `sudo`, `doas`, `env`, `nice`, `nohup`, `timeout`,
+  `xargs` and similar wrappers. Every later word is tried as the start of a
+  command, so `sudo echo rm` is denied too;
+* a pattern with more colons than one: `npm run build:prod` matches.
+
+An argv that cannot be read is denied: an empty one, a whole command line in
+one string, `env -S`, or a wrapped command of more than 4096 words.
+
+**Text patterns cannot stop a determined command.** These get past a
+`rm -rf:*` or `git push:*` deny rule:
+
+* other spellings of the flags: `rm -fr`, `rm -r -f`, `rm --recursive`;
+* options before a subcommand: `git -C . push`;
+* programs that run text or delete by themselves: `sh -c "rm -rf x"`,
+  `python -c`, `find -delete`;
+* aliases, copies, symlinks and unlisted wrappers.
+
+Use these rules to catch mistakes and to make intent explicit. To contain an
+agent you do not trust, use a sandbox.
+
+Allow rules are exact about the program, but `*` also crosses argument
+boundaries: `rm:-rf /tmp/*` allows `rm -rf /tmp/a /etc`.
+
 ## Scoped grants: permissions that travel with the work
 
 Flat allowlists have no idea what any entry was for. The same command is
@@ -94,7 +122,9 @@ A deny is a **floor no scope can dig under**: a project cannot allow what the
 developer denied globally, because "I opened a folder and it lost my safety
 rails" is not an acceptable failure mode. The cost is honest: you cannot
 locally re-enable something denied for you — to un-deny, edit the wider
-scope.
+scope. A deny also applies when the context does not name its scope at all;
+only naming a different key (another project, another box) leaves it behind.
+Allow and ask need the scope to be named.
 
 ```rust
 use tool_judge::{Grant, GrantSet, ResolutionVerdict, Scope, ScopeContext, Verdict};

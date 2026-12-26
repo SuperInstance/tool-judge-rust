@@ -47,7 +47,7 @@ use std::error::Error;
 use std::fmt;
 use std::str::FromStr;
 
-use crate::rails::{Pattern, Verdict};
+use crate::rails::{matches_widely, unreadable, Pattern, Verdict};
 
 /// Where a grant applies. Ordered narrowest to widest: the integer order
 /// *is* the precedence order, so sorting is the resolution and there is no
@@ -473,15 +473,18 @@ impl GrantSet {
     /// Grants applicable to a context. Note the deliberate semantics:
     /// grants at [`Scope::User`] are always included, regardless of the
     /// user key, because user scope means "everything, everywhere".
+    /// Deny grants of a scope the context leaves unnamed are included too.
     /// (The stricter [`GrantSet::resolve`] requires the user key to match
-    /// when one is supplied; this query is a superset view.)
+    /// for allow and ask; this query is a superset view.)
     #[must_use]
     pub fn applicable(&self, ctx: &ScopeContext) -> Vec<&Grant> {
         let live: Vec<(Scope, String)> = applicable_scopes(ctx);
         self.grants
             .iter()
             .filter(|g| {
-                live.iter().any(|(s, k)| *s == g.scope && k == &g.key) || g.scope == Scope::User
+                live.iter().any(|(s, k)| *s == g.scope && k == &g.key)
+                    || g.scope == Scope::User
+                    || (g.verdict == Verdict::Deny && !live.iter().any(|(s, _)| *s == g.scope))
             })
             .collect()
     }
@@ -497,16 +500,28 @@ impl GrantSet {
         let live = applicable_scopes(ctx);
         let mut considered = 0usize;
 
+        if let Some(reason) = unreadable(argv) {
+            return Resolution {
+                verdict: ResolutionVerdict::Deny,
+                reason: reason.to_string(),
+                grant: None,
+                considered,
+            };
+        }
+
         // Pass 1: any applicable deny wins, at any depth. This is the floor.
-        for (scope, key) in &live {
+        // A scope the context does not name cannot be ruled out, so its denies
+        // apply.
+        for scope in Scope::all() {
+            let named = live.iter().find(|(s, _)| *s == scope);
             for g in &self.grants {
-                if g.scope != *scope || &g.key != key {
+                if g.scope != scope || named.is_some_and(|(_, k)| k != &g.key) {
                     continue;
                 }
                 if g.verdict != Verdict::Deny {
                     continue;
                 }
-                if Pattern::compile(&g.pattern).matches(argv) {
+                if matches_widely(&Pattern::compile(&g.pattern), argv) {
                     considered += 1;
                     let reason = if g.reason.is_empty() {
                         format!("denied by {}", g.describe())
@@ -531,8 +546,11 @@ impl GrantSet {
                 .filter(|g| {
                     g.scope == *scope
                         && &g.key == key
-                        && matches!(g.verdict, Verdict::Allow | Verdict::Ask)
-                        && Pattern::compile(&g.pattern).matches(argv)
+                        && match g.verdict {
+                            Verdict::Allow => Pattern::compile(&g.pattern).matches(argv),
+                            Verdict::Ask => matches_widely(&Pattern::compile(&g.pattern), argv),
+                            Verdict::Deny => false,
+                        }
                 })
                 .collect();
             if let Some(g) = hits.last() {
