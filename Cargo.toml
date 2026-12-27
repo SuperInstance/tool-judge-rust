@@ -1,6 +1,6 @@
 [package]
 name = "tool-judge"
-version = "0.2.0"
+version = "0.2.1"
 exclude = ["PROGRESS.md", ".github/"]
 edition = "2021"
 description = "Deterministic command-permission rails for agents: patterns in, verdicts out, no model involved."
